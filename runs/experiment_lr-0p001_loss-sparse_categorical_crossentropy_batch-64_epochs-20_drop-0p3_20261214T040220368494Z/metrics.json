@@ -1,0 +1,22 @@
+{
+  "candidate_validation_metrics": {
+    "logistic_regression": {
+      "accuracy": 0.7921270718232044,
+      "macro_f1": 0.7506640353832844
+    },
+    "sequential_dnn": {
+      "accuracy": 0.7914364640883977,
+      "macro_f1": 0.7410418917425298
+    }
+  },
+  "selected_model_type": "logistic_regression",
+  "selected_test_metrics": {
+    "accuracy": 0.8019323671497585,
+    "macro_f1": 0.7632847724553701
+  },
+  "selected_validation_metrics": {
+    "accuracy": 0.7921270718232044,
+    "macro_f1": 0.7506640353832844
+  },
+  "selection_metric": "validation_macro_f1"
+}

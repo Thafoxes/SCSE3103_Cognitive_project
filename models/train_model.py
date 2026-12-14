@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import json
-from dataclasses import asdict, dataclass
+import re
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,16 +26,29 @@ if TYPE_CHECKING:
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LABEL_TO_INDEX = {"negative": 0, "neutral": 1, "positive": 2}
+SUPPORTED_LOSSES = (
+    "sparse_categorical_crossentropy",
+    "categorical_crossentropy",
+)
 MODEL_ARTIFACT_FORMATS = {
     "logistic_regression": "joblib",
     "sequential_dnn": "keras",
+}
+CONFIGURABLE_FILENAMES = {
+    "baseline_filename": ".joblib",
+    "dnn_filename": ".keras",
+    "manifest_filename": ".json",
+    "run_config_filename": ".json",
+    "metrics_filename": ".json",
 }
 
 
 @dataclass(frozen=True)
 class TrainingConfig:
     data_path: Path = REPO_ROOT / "data" / "master_training_dataset.csv"
-    output_dir: Path = REPO_ROOT / "models"
+    runs_dir: Path = REPO_ROOT / "runs"
+    output_dir: Path | None = None
+    run_name: str | None = None
     text_column: str = "text_for_model"
     label_column: str = "airline_sentiment"
     random_state: int = 42
@@ -49,21 +64,39 @@ class TrainingConfig:
     hidden_units: int = 64
     dropout_rate: float = 0.3
     learning_rate: float = 1e-3
+    loss: str = "sparse_categorical_crossentropy"
     batch_size: int = 64
     max_epochs: int = 20
     early_stopping_patience: int = 3
+    baseline_filename: str = "baseline_logreg.joblib"
+    dnn_filename: str = "sentiment_dnn.keras"
+    manifest_filename: str = "best_model.json"
+    run_config_filename: str = "run_config.json"
+    metrics_filename: str = "metrics.json"
+
+    @property
+    def artifact_directory(self) -> Path:
+        return self.output_dir if self.output_dir is not None else self.runs_dir
 
     @property
     def baseline_path(self) -> Path:
-        return self.output_dir / "baseline_logreg.joblib"
+        return self.artifact_directory / self.baseline_filename
 
     @property
     def dnn_path(self) -> Path:
-        return self.output_dir / "sentiment_dnn.keras"
+        return self.artifact_directory / self.dnn_filename
 
     @property
     def manifest_path(self) -> Path:
-        return self.output_dir / "best_model.json"
+        return self.artifact_directory / self.manifest_filename
+
+    @property
+    def run_config_path(self) -> Path:
+        return self.artifact_directory / self.run_config_filename
+
+    @property
+    def metrics_path(self) -> Path:
+        return self.artifact_directory / self.metrics_filename
 
 
 @dataclass(frozen=True)
@@ -223,7 +256,7 @@ def train_baseline(
         partitions.y_validation,
         "Logistic Regression validation",
     )
-    config.output_dir.mkdir(parents=True, exist_ok=True)
+    config.artifact_directory.mkdir(parents=True, exist_ok=True)
     joblib.dump(model, config.baseline_path)
     print(f"Saved Logistic Regression pipeline to {config.baseline_path}")
     return TrainedCandidate(
@@ -240,6 +273,9 @@ def build_dnn_model(
 ) -> keras.Sequential:
     """Build the DNN and adapt its vocabulary on training text only."""
     keras_package = ensure_tensorflow_backend()
+    if config.loss not in SUPPORTED_LOSSES:
+        raise ValueError(f"Unsupported DNN loss: {config.loss}")
+
     vectorizer = keras_package.layers.TextVectorization(
         max_tokens=config.vocabulary_size,
         output_mode="int",
@@ -265,12 +301,28 @@ def build_dnn_model(
     )
     model.compile(
         optimizer=keras_package.optimizers.Adam(learning_rate=config.learning_rate),
-        loss=keras_package.losses.SparseCategoricalCrossentropy(),
+        loss=(
+            keras_package.losses.SparseCategoricalCrossentropy()
+            if config.loss == "sparse_categorical_crossentropy"
+            else keras_package.losses.CategoricalCrossentropy()
+        ),
         metrics=[
-            keras_package.metrics.SparseCategoricalAccuracy(name="accuracy")
+            (
+                keras_package.metrics.SparseCategoricalAccuracy(name="accuracy")
+                if config.loss == "sparse_categorical_crossentropy"
+                else keras_package.metrics.CategoricalAccuracy(name="accuracy")
+            )
         ],
     )
     return model
+
+
+def format_labels_for_loss(labels: np.ndarray, loss: str) -> np.ndarray:
+    if loss == "sparse_categorical_crossentropy":
+        return labels
+    if loss == "categorical_crossentropy":
+        return np.eye(len(LABEL_TO_INDEX), dtype=np.float32)[labels]
+    raise ValueError(f"Unsupported DNN loss: {loss}")
 
 
 def build_validation_macro_f1_callback(
@@ -330,6 +382,20 @@ def train_dnn(
         y=partitions.y_train,
     )
     class_weight = {index: float(weight) for index, weight in enumerate(weights)}
+    train_targets = format_labels_for_loss(partitions.y_train, config.loss)
+    validation_targets = format_labels_for_loss(
+        partitions.y_validation,
+        config.loss,
+    )
+    if config.loss == "sparse_categorical_crossentropy":
+        sample_weight_options = {"class_weight": class_weight}
+    else:
+        sample_weights = np.asarray(
+            [class_weight[int(label)] for label in partitions.y_train],
+            dtype=np.float32,
+        )
+        sample_weight_options = {"sample_weight": sample_weights}
+
     macro_f1_callback = build_validation_macro_f1_callback(
         keras_package,
         partitions.x_validation,
@@ -347,13 +413,13 @@ def train_dnn(
 
     model.fit(
         partitions.x_train,
-        partitions.y_train,
-        validation_data=(partitions.x_validation, partitions.y_validation),
+        train_targets,
+        validation_data=(partitions.x_validation, validation_targets),
         epochs=config.max_epochs,
         batch_size=config.batch_size,
-        class_weight=class_weight,
         callbacks=callbacks,
         verbose=1,
+        **sample_weight_options,
     )
 
     if macro_f1_callback.best_weights is None:
@@ -367,7 +433,7 @@ def train_dnn(
         partitions.y_validation,
         "DNN validation at best macro-F1",
     )
-    config.output_dir.mkdir(parents=True, exist_ok=True)
+    config.artifact_directory.mkdir(parents=True, exist_ok=True)
     model.save(config.dnn_path)
     print(f"Saved Sequential DNN to {config.dnn_path}")
     return TrainedCandidate(
@@ -425,7 +491,7 @@ def write_best_model_manifest(
 
     try:
         relative_artifact_path = candidate.artifact_path.resolve().relative_to(
-            config.output_dir.resolve()
+            config.artifact_directory.resolve()
         )
     except ValueError as exc:
         raise ValueError(
@@ -449,7 +515,7 @@ def write_best_model_manifest(
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
     }
 
-    config.output_dir.mkdir(parents=True, exist_ok=True)
+    config.artifact_directory.mkdir(parents=True, exist_ok=True)
     temporary_path = config.manifest_path.with_suffix(".json.tmp")
     temporary_path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True),
@@ -458,6 +524,196 @@ def write_best_model_manifest(
     temporary_path.replace(config.manifest_path)
     print(f"Saved best-model manifest to {config.manifest_path}")
     return config.manifest_path
+
+
+def validate_training_config(config: TrainingConfig) -> None:
+    if config.loss not in SUPPORTED_LOSSES:
+        raise ValueError(f"Unsupported DNN loss: {config.loss}")
+    if config.learning_rate <= 0:
+        raise ValueError("learning_rate must be greater than zero.")
+    if not 0 <= config.dropout_rate < 1:
+        raise ValueError("dropout_rate must be in the range [0, 1).")
+    for name in (
+        "batch_size",
+        "max_epochs",
+        "early_stopping_patience",
+        "vocabulary_size",
+        "sequence_length",
+        "embedding_dimension",
+        "hidden_units",
+        "tfidf_max_features",
+        "tfidf_min_df",
+        "logistic_max_iter",
+    ):
+        if getattr(config, name) <= 0:
+            raise ValueError(f"{name} must be greater than zero.")
+
+    if not 0 < config.test_fraction < 1:
+        raise ValueError("test_fraction must be between 0 and 1.")
+    if not 0 < config.validation_fraction < 1:
+        raise ValueError("validation_fraction must be between 0 and 1.")
+    if config.test_fraction + config.validation_fraction >= 1:
+        raise ValueError("The combined validation and test fractions must be below 1.")
+
+    for field_name, expected_suffix in CONFIGURABLE_FILENAMES.items():
+        filename = getattr(config, field_name)
+        path = Path(filename)
+        if (
+            not filename
+            or path.name != filename
+            or path.suffix.lower() != expected_suffix
+        ):
+            raise ValueError(
+                f"{field_name} must be a filename ending in {expected_suffix}."
+            )
+
+    filenames = [getattr(config, field_name) for field_name in CONFIGURABLE_FILENAMES]
+    if len({filename.casefold() for filename in filenames}) != len(filenames):
+        raise ValueError("Each output filename must be unique.")
+
+
+def build_argument_parser() -> argparse.ArgumentParser:
+    defaults = TrainingConfig()
+    parser = argparse.ArgumentParser(
+        description="Train and compare the Logistic Regression and Sequential DNN models."
+    )
+    parser.add_argument("--data-path", type=Path, default=defaults.data_path)
+    parser.add_argument("--runs-dir", type=Path, default=defaults.runs_dir)
+    parser.add_argument("--run-name", default=defaults.run_name)
+    parser.add_argument("--learning-rate", type=float, default=defaults.learning_rate)
+    parser.add_argument("--loss", choices=SUPPORTED_LOSSES, default=defaults.loss)
+    parser.add_argument("--dropout-rate", type=float, default=defaults.dropout_rate)
+    parser.add_argument("--batch-size", type=int, default=defaults.batch_size)
+    parser.add_argument("--max-epochs", type=int, default=defaults.max_epochs)
+    parser.add_argument(
+        "--embedding-dimension",
+        type=int,
+        default=defaults.embedding_dimension,
+    )
+    parser.add_argument("--hidden-units", type=int, default=defaults.hidden_units)
+    parser.add_argument(
+        "--early-stopping-patience",
+        type=int,
+        default=defaults.early_stopping_patience,
+    )
+    parser.add_argument(
+        "--vocabulary-size",
+        type=int,
+        default=defaults.vocabulary_size,
+    )
+    parser.add_argument(
+        "--sequence-length",
+        type=int,
+        default=defaults.sequence_length,
+    )
+    parser.add_argument(
+        "--tfidf-max-features",
+        type=int,
+        default=defaults.tfidf_max_features,
+    )
+    parser.add_argument("--tfidf-min-df", type=int, default=defaults.tfidf_min_df)
+    parser.add_argument(
+        "--test-fraction",
+        type=float,
+        default=defaults.test_fraction,
+    )
+    parser.add_argument(
+        "--validation-fraction",
+        type=float,
+        default=defaults.validation_fraction,
+    )
+    parser.add_argument(
+        "--logistic-max-iter",
+        type=int,
+        default=defaults.logistic_max_iter,
+    )
+    parser.add_argument("--random-state", type=int, default=defaults.random_state)
+    parser.add_argument(
+        "--baseline-filename",
+        default=defaults.baseline_filename,
+    )
+    parser.add_argument("--dnn-filename", default=defaults.dnn_filename)
+    parser.add_argument(
+        "--manifest-filename",
+        dest="manifest_filename",
+        default=defaults.manifest_filename,
+    )
+    parser.add_argument(
+        "--run-config-filename",
+        default=defaults.run_config_filename,
+    )
+    parser.add_argument("--metrics-filename", default=defaults.metrics_filename)
+    return parser
+
+
+def parse_training_config(argv: list[str] | None = None) -> TrainingConfig:
+    config = TrainingConfig(**vars(build_argument_parser().parse_args(argv)))
+    validate_training_config(config)
+    return config
+
+
+def format_run_value(value: float) -> str:
+    return format(value, "g").replace("-", "m").replace(".", "p")
+
+
+def build_run_directory_name(
+    config: TrainingConfig,
+    timestamp: datetime | None = None,
+) -> str:
+    prefix = re.sub(r"[^A-Za-z0-9._-]+", "-", config.run_name or "sentiment")
+    prefix = prefix.strip("._-")
+    if not prefix:
+        raise ValueError("run_name must contain at least one usable character.")
+
+    timestamp = timestamp or datetime.now(timezone.utc)
+    timestamp_text = timestamp.strftime("%Y%m%dT%H%M%S%fZ")
+    return "_".join(
+        (
+            prefix,
+            f"lr-{format_run_value(config.learning_rate)}",
+            f"loss-{config.loss}",
+            f"batch-{config.batch_size}",
+            f"epochs-{config.max_epochs}",
+            f"drop-{format_run_value(config.dropout_rate)}",
+            timestamp_text,
+        )
+    )
+
+
+def create_run_directory(
+    config: TrainingConfig,
+    timestamp: datetime | None = None,
+) -> Path:
+    if config.output_dir is not None:
+        run_dir = config.output_dir
+        if run_dir.exists() and (
+            not run_dir.is_dir() or any(run_dir.iterdir())
+        ):
+            raise FileExistsError(f"Run output directory is not empty: {run_dir}")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return run_dir
+
+    config.runs_dir.mkdir(parents=True, exist_ok=True)
+    base_name = build_run_directory_name(config, timestamp)
+    run_dir = config.runs_dir / base_name
+    collision = 1
+    while True:
+        try:
+            run_dir.mkdir()
+            return run_dir
+        except FileExistsError:
+            run_dir = config.runs_dir / f"{base_name}_{collision:02d}"
+            collision += 1
+
+
+def write_json_file(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    temporary_path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    temporary_path.replace(path)
 
 
 def ensure_tensorflow_backend() -> Any:
@@ -484,9 +740,17 @@ def ensure_tensorflow_backend() -> Any:
     return keras_package
 
 
-def main(config: TrainingConfig = TrainingConfig()) -> None:
+def main(config: TrainingConfig | None = None) -> Path:
+    config = config or parse_training_config()
+    validate_training_config(config)
     ensure_tensorflow_backend()
-    config.output_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = create_run_directory(config)
+    config = replace(config, output_dir=run_dir)
+    write_json_file(
+        config.run_config_path,
+        serialize_training_config(config),
+    )
+
     texts, labels = load_dataset(config)
     partitions = make_stratified_split(texts, labels, config)
 
@@ -512,6 +776,21 @@ def main(config: TrainingConfig = TrainingConfig()) -> None:
         "Selected model test",
     )
     write_best_model_manifest(winner, test_metrics, config)
+    write_json_file(
+        config.metrics_path,
+        {
+            "selection_metric": "validation_macro_f1",
+            "candidate_validation_metrics": {
+                candidate.model_type: candidate.validation_metrics
+                for candidate in (baseline, dnn)
+            },
+            "selected_model_type": winner.model_type,
+            "selected_validation_metrics": winner.validation_metrics,
+            "selected_test_metrics": test_metrics,
+        },
+    )
+    print(f"Run outputs saved to {run_dir}")
+    return run_dir
 
 
 if __name__ == "__main__":

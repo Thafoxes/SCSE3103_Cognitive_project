@@ -1,9 +1,11 @@
 """Load the selected sentiment model and predict from raw text."""
 
+import builtins
 import json
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 import joblib
 import numpy as np
@@ -70,6 +72,23 @@ def load_best_model(
     return LoadedBestModel(model_type=model_type, model=model, manifest=manifest)
 
 
+@contextmanager
+def _utf8_text_open() -> Iterator[None]:
+    """Work around Keras IndexLookup.load_assets opening UTF-8 vocabulary.txt without encoding on Windows cp1252."""
+    original_open = builtins.open
+
+    def utf8_open(file: Any, mode: str = "r", buffering: int = -1, encoding: str | None = None, *args: Any, **kwargs: Any) -> Any:
+        if "b" not in mode and encoding is None:
+            encoding = "utf-8"
+        return original_open(file, mode, buffering, encoding, *args, **kwargs)
+
+    builtins.open = utf8_open  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        builtins.open = original_open
+
+
 def load_keras_model(artifact_path: Path) -> Any:
     try:
         import keras
@@ -80,7 +99,8 @@ def load_keras_model(artifact_path: Path) -> Any:
         ) from exc
     if keras.backend.backend() != "tensorflow":
         raise RuntimeError("The selected DNN requires the TensorFlow Keras backend.")
-    return keras.models.load_model(artifact_path)
+    with _utf8_text_open():
+        return keras.models.load_model(artifact_path)
 
 
 def predict_sentiment(

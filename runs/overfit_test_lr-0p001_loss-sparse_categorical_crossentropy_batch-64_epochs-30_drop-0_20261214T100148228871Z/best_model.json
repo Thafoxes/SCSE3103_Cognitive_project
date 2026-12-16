@@ -1,0 +1,58 @@
+{
+  "artifact_format": "joblib",
+  "artifact_path": "baseline_logreg.joblib",
+  "created_at_utc": "2026-12-14T10:01:53.530127+00:00",
+  "label_to_index": {
+    "negative": 0,
+    "neutral": 1,
+    "positive": 2
+  },
+  "model_type": "logistic_regression",
+  "preprocessing": {
+    "function": "prepare_model_text",
+    "module": "models.text_preprocessing"
+  },
+  "schema_version": 1,
+  "selection_metric": "validation_macro_f1",
+  "test_metrics": {
+    "accuracy": 0.8019323671497585,
+    "macro_f1": 0.7632847724553701
+  },
+  "training_config": {
+    "baseline_filename": "baseline_logreg.joblib",
+    "batch_size": 64,
+    "data_path": "D:\\Github\\SCSE3103_Cognitive_project\\data\\master_training_dataset.csv",
+    "dnn_filename": "sentiment_dnn.keras",
+    "dropout_rate": 0.0,
+    "early_stopping_patience": 3,
+    "embedding_dimension": 64,
+    "hidden_units": 64,
+    "label_column": "airline_sentiment",
+    "learning_rate": 0.001,
+    "logistic_max_iter": 1000,
+    "loss": "sparse_categorical_crossentropy",
+    "manifest_filename": "best_model.json",
+    "max_epochs": 30,
+    "metrics_filename": "metrics.json",
+    "output_dir": "runs\\overfit_test_lr-0p001_loss-sparse_categorical_crossentropy_batch-64_epochs-30_drop-0_20261214T100148228871Z",
+    "random_state": 42,
+    "run_config_filename": "run_config.json",
+    "run_name": "overfit_test",
+    "runs_dir": "runs",
+    "sequence_length": 50,
+    "test_fraction": 0.1,
+    "text_column": "text_for_model",
+    "tfidf_max_features": 10000,
+    "tfidf_min_df": 2,
+    "tfidf_ngram_range": [
+      1,
+      2
+    ],
+    "validation_fraction": 0.1,
+    "vocabulary_size": 10000
+  },
+  "validation_metrics": {
+    "accuracy": 0.7921270718232044,
+    "macro_f1": 0.7506640353832844
+  }
+}
